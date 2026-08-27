@@ -150,8 +150,21 @@ def _cluster_frags(pairs, tol=0.02):
     return clusters
 
 
-def summarize_fragments(pairs, n=20):
-    """Top-N fragment ions as a semicolon-delimited, base-peak-normalised string."""
+def summarize_fragments(pairs, n=None):
+    """All fragment ions (after clustering near-identical peaks) as a
+    semicolon-delimited, base-peak-normalised string, sorted by intensity.
+
+    Was capped at the top 20 by default (n=20, sliced with [:n]) — moleculeid-
+    api's spectral matching (library_match.py's cosine similarity) reads this
+    exact string for its "sample" side, and library reference spectra
+    (compounds.pos_frags, populated by MoleculeID_Processor.py's matching
+    top_frags()) were capped the same way, so neither side of a spectral
+    comparison could ever show more than 20 peaks no matter how many the
+    instrument actually recorded. n is kept as an optional override (pass an
+    int to cap again) but defaults to unbounded — every clustered peak is
+    exported. Clustering itself (near-identical peaks within tol Da merged
+    into one entry) still happens — that's real peak deduplication, not
+    truncation, and stays regardless of n."""
     try:
         clean = [(float(a), float(b)) for a, b in pairs if float(b) > 0]
     except Exception:
@@ -164,10 +177,10 @@ def summarize_fragments(pairs, n=20):
     max_c = max(b for _, b in clustered)
     if not max_c:
         return ""
-    return "; ".join(
-        f"{a:.4f}({b / max_c * 100:.0f}%)"
-        for a, b in sorted(clustered, key=lambda x: -x[1])[:n]
-    )
+    ranked = sorted(clustered, key=lambda x: -x[1])
+    if n is not None:
+        ranked = ranked[:n]
+    return "; ".join(f"{a:.4f}({b / max_c * 100:.0f}%)" for a, b in ranked)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
