@@ -273,6 +273,11 @@ def read_ms_scans_mzml(path, cb=None):
     return ms1, ms2
 
 
+def _child(elem, name):
+    """First direct child with this local name, whatever its XML namespace."""
+    return next((c for c in elem if c.tag.split("}")[-1] == name), None)
+
+
 def read_ms_scans_mzxml(path, cb=None):
     import xml.etree.ElementTree as ET
 
@@ -286,7 +291,7 @@ def read_ms_scans_mzxml(path, cb=None):
             cb(f"  Parsed {n:,} scans…")
         lvl = int(elem.get("msLevel", "1"))
         rt_min = _rt_to_min(elem.get("retentionTime", "0"))
-        peaks_el = elem.find("peaks")
+        peaks_el = _child(elem, "peaks")
         mz_arr = int_arr = []
         if peaks_el is not None and peaks_el.text:
             prec = int(peaks_el.get("precision", "32"))
@@ -303,7 +308,7 @@ def read_ms_scans_mzxml(path, cb=None):
                 ms1.append({"rt_min": rt_min, "mz": mz_np[order], "inten": in_np[order]})
         elif lvl == 2:
             prec_mz = 0.0
-            prec_el = elem.find("precursorMz")
+            prec_el = _child(elem, "precursorMz")
             if prec_el is not None:
                 try:
                     prec_mz = float(prec_el.text or 0)
@@ -1647,6 +1652,9 @@ def run_alignment(
                 chrom_by_sample[idx] = d                  # d=chrom (None for MGF samples)
             n_ok += 1
             flog(f"[{idx + 1}/{total}] {name}: {c}; {len(a)} peaks.", "OK")
+            if c == "0 MS1 / 0 MS2 scans" or c == "0 MGF spectra":
+                flog(f"[{idx + 1}/{total}] {name}: no scans could be read from this "
+                     f"file; it will be an empty sample.", "WARN")
         log_q.put(("STAT", (n_done, n_ok, n_peaks_total,
                             _calc_eta(start_time, n_done, total - n_done))))
 
