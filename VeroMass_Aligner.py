@@ -487,6 +487,16 @@ def get_trfp_url():
             "download/v1.4.5/ThermoRawFileParser1.4.5.zip")
 
 
+_TRFP_LOCK = threading.Lock()
+
+
+def ensure_trfp(cb, custom=""):
+    """Find the parser, downloading it once even when several conversion
+    threads need it at the same moment."""
+    with _TRFP_LOCK:
+        return find_trfp(custom) or download_trfp(cb)
+
+
 def download_trfp(cb):
     TRFP_DIR.mkdir(parents=True, exist_ok=True)
     url = get_trfp_url()
@@ -600,9 +610,7 @@ def convert_raw(raw_path, out_dir, cb, custom_trfp="", out_format="mzML"):
         except OSError:
             pass
 
-    trfp = find_trfp(custom_trfp)
-    if not trfp:
-        trfp = download_trfp(cb)
+    trfp = ensure_trfp(cb, custom_trfp)
     cb(f"  Converting via ThermoRawFileParser → {fmt_name}: {raw_path.name}…")
 
     # Convert to a temp file in the same directory, validate, then atomically
@@ -1624,6 +1632,15 @@ def run_alignment(
             return
         flog(f"Total MS files: {total}")
         sample_names = [os.path.basename(p) for p in files]
+        # RAW files here are converted by separate detection processes, which
+        # share no lock, so make sure the parser is in place before they start.
+        if any(p.lower().endswith(".raw")
+               and not os.path.exists(os.path.join(cache_dir, Path(p).stem + ".mzML"))
+               for p in files):
+            try:
+                ensure_trfp(cb)
+            except Exception as exc:
+                flog(f"Could not prepare ThermoRawFileParser: {exc}", "WARN")
 
     # ── Peak detection: PROCESS POOL across files, with a serial fallback ─────
     # Each file is independent. Detection is dominated by mzML PARSING, which is

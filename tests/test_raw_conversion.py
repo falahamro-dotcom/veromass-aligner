@@ -61,3 +61,37 @@ def test_scan_of_other_folders_is_unchanged(aligner, tmp_path):
         path.parent.mkdir(exist_ok=True)
         path.write_text("x")
     assert _names(aligner, tmp_path) == ["a.mgf", "a.mzML", "b.mgf"]
+
+
+def test_parallel_first_run_downloads_the_parser_once(aligner, tmp_path, monkeypatch):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("ThermoRawFileParser.exe", "exe")
+    downloads = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            time.sleep(0.05)
+            yield archive.getvalue()
+
+    def get(url, **kwargs):
+        downloads.append(url)
+        return Response()
+    monkeypatch.setattr(aligner, "TRFP_DIR", tmp_path / "trfp")
+    monkeypatch.setattr(aligner, "get_trfp_url", lambda: "https://example.invalid/p.zip")
+    monkeypatch.setattr(aligner.req, "get", get)
+
+    def convert(i):
+        def fake(cmd, cb, timeout):
+            Path(cmd[2][3:]).write_text(" " * 1200 + "</mzML>")
+            return 0, ""
+        monkeypatch.setattr(aligner, "_run_with_heartbeat", fake)
+        return aligner.convert_raw(tmp_path / f"S{i}.raw", tmp_path / "out", lambda *a: None)
+    with ThreadPoolExecutor(6) as pool:
+        made = list(pool.map(convert, range(6)))
+    assert [Path(p).name for p in made] == [f"S{i}.mzML" for i in range(6)]
+    assert len(downloads) == 1
+    assert list((tmp_path / "trfp").glob("*.zip")) == []
