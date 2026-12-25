@@ -72,6 +72,9 @@ from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 TOOL_NAME     = "VeroMass Aligner"
 VERSION       = "1.11.3"
 OUTPUT_SUBDIR = "VeroMass_Aligner_Output"
+# Converted MGF files go here, apart from the mzML of the same runs, so that
+# aligning the converted folder does not count every sample twice.
+MGF_SUBDIR    = "VeroMass_MGF"
 MS_EXTS = (".mzml", ".mzxml", ".raw", ".mgf")   # directly-readable MS files
 ARCHIVE_EXTS = (".zip",)                          # extracted, then scanned for MS_EXTS
 SUPPORTED_EXTS = MS_EXTS + ARCHIVE_EXTS           # what the folder scanner picks up
@@ -580,7 +583,7 @@ def convert_raw(raw_path, out_dir, cb, custom_trfp="", out_format="mzML"):
     out_dir.mkdir(parents=True, exist_ok=True)
     fmt_lower = out_format.lower().strip()
     ext = ".mgf" if fmt_lower == "mgf" else ".mzML"
-    fmt_flag = "1" if fmt_lower == "mgf" else "2"
+    fmt_flag = "0" if fmt_lower == "mgf" else "2"   # 0 = MGF, 2 = indexed mzML
     fmt_name = "MGF" if fmt_lower == "mgf" else "mzML"
     expected = out_dir / (raw_path.stem + ext)
     complete_fn = _mgf_complete if fmt_lower == "mgf" else _mzml_complete
@@ -1796,6 +1799,7 @@ def scan_input_files(folder, recurse):
     result = []
     if recurse:
         for root, _dirs, fs in os.walk(folder):
+            _dirs[:] = [d for d in _dirs if d != MGF_SUBDIR]
             for f in fs:
                 if f.lower().endswith(SUPPORTED_EXTS):
                     result.append(os.path.join(root, f))
@@ -1803,6 +1807,10 @@ def scan_input_files(folder, recurse):
         for f in sorted(os.listdir(folder)):
             if f.lower().endswith(SUPPORTED_EXTS):
                 result.append(os.path.join(folder, f))
+    # An MGF-only conversion has nothing else to offer, so use the MGF files.
+    mgf_dir = os.path.join(folder, MGF_SUBDIR)
+    if not result and os.path.isdir(mgf_dir):
+        return scan_input_files(mgf_dir, False)
     return sorted(result)
 
 
@@ -1977,6 +1985,8 @@ def run_conversion(
         fmt_label = out_format if out_format.lower() != "both" else "mzML and MGF"
         flog(f"Converting {len(raw_files)} RAW file(s) to {fmt_label}, {n_conv} at a time…")
 
+        mgf_dir = os.path.join(out_dir, MGF_SUBDIR)
+
         def _convert_one(path):
             nonlocal n_done, n_ok
             if stop_event.is_set():
@@ -1986,7 +1996,9 @@ def run_conversion(
                 if out_format.lower() == "both":
                     # Produce both formats: mzML for alignment, MGF for libraries
                     convert_raw(path, out_dir, cb, out_format="mzML")
-                    convert_raw(path, out_dir, cb, out_format="MGF")
+                    convert_raw(path, mgf_dir, cb, out_format="MGF")
+                elif out_format.lower() == "mgf":
+                    convert_raw(path, mgf_dir, cb, out_format="MGF")
                 else:
                     convert_raw(path, out_dir, cb, out_format=out_format)
                 n_ok += 1
