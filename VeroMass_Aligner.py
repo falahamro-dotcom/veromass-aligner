@@ -72,6 +72,9 @@ from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 TOOL_NAME     = "VeroMass Aligner"
 VERSION       = "1.11.3"
 OUTPUT_SUBDIR = "VeroMass_Aligner_Output"
+# Converted MGF files go here, apart from the mzML of the same runs, so that
+# aligning the converted folder does not count every sample twice.
+MGF_SUBDIR    = "VeroMass_MGF"
 MS_EXTS = (".mzml", ".mzxml", ".raw", ".mgf")   # directly-readable MS files
 ARCHIVE_EXTS = (".zip",)                          # extracted, then scanned for MS_EXTS
 SUPPORTED_EXTS = MS_EXTS + ARCHIVE_EXTS           # what the folder scanner picks up
@@ -273,6 +276,11 @@ def read_ms_scans_mzml(path, cb=None):
     return ms1, ms2
 
 
+def _child(elem, name):
+    """First direct child with this local name, whatever its XML namespace."""
+    return next((c for c in elem if c.tag.split("}")[-1] == name), None)
+
+
 def read_ms_scans_mzxml(path, cb=None):
     import xml.etree.ElementTree as ET
 
@@ -286,7 +294,7 @@ def read_ms_scans_mzxml(path, cb=None):
             cb(f"  Parsed {n:,} scans…")
         lvl = int(elem.get("msLevel", "1"))
         rt_min = _rt_to_min(elem.get("retentionTime", "0"))
-        peaks_el = elem.find("peaks")
+        peaks_el = _child(elem, "peaks")
         mz_arr = int_arr = []
         if peaks_el is not None and peaks_el.text:
             prec = int(peaks_el.get("precision", "32"))
@@ -303,7 +311,7 @@ def read_ms_scans_mzxml(path, cb=None):
                 ms1.append({"rt_min": rt_min, "mz": mz_np[order], "inten": in_np[order]})
         elif lvl == 2:
             prec_mz = 0.0
-            prec_el = elem.find("precursorMz")
+            prec_el = _child(elem, "precursorMz")
             if prec_el is not None:
                 try:
                     prec_mz = float(prec_el.text or 0)
@@ -479,6 +487,16 @@ def get_trfp_url():
             "download/v1.4.5/ThermoRawFileParser1.4.5.zip")
 
 
+_TRFP_LOCK = threading.Lock()
+
+
+def ensure_trfp(cb, custom=""):
+    """Find the parser, downloading it once even when several conversion
+    threads need it at the same moment."""
+    with _TRFP_LOCK:
+        return find_trfp(custom) or download_trfp(cb)
+
+
 def download_trfp(cb):
     TRFP_DIR.mkdir(parents=True, exist_ok=True)
     url = get_trfp_url()
@@ -575,7 +593,7 @@ def convert_raw(raw_path, out_dir, cb, custom_trfp="", out_format="mzML"):
     out_dir.mkdir(parents=True, exist_ok=True)
     fmt_lower = out_format.lower().strip()
     ext = ".mgf" if fmt_lower == "mgf" else ".mzML"
-    fmt_flag = "1" if fmt_lower == "mgf" else "2"
+    fmt_flag = "0" if fmt_lower == "mgf" else "2"   # 0 = MGF, 2 = indexed mzML
     fmt_name = "MGF" if fmt_lower == "mgf" else "mzML"
     expected = out_dir / (raw_path.stem + ext)
     complete_fn = _mgf_complete if fmt_lower == "mgf" else _mzml_complete
@@ -592,9 +610,7 @@ def convert_raw(raw_path, out_dir, cb, custom_trfp="", out_format="mzML"):
         except OSError:
             pass
 
-    trfp = find_trfp(custom_trfp)
-    if not trfp:
-        trfp = download_trfp(cb)
+    trfp = ensure_trfp(cb, custom_trfp)
     cb(f"  Converting via ThermoRawFileParser → {fmt_name}: {raw_path.name}…")
 
     # Convert to a temp file in the same directory, validate, then atomically
@@ -1346,12 +1362,14 @@ def compute_rt_correction(store, features, n_samples, min_frac_anchor=0.8, span=
     `_loess_curve`, with linear extrapolation (continuing the boundary
     segment's slope) instead of clamping beyond the anchor range.
     """
+    # The ids actually present: not 0..n_samples-1 when an input file failed.
+    sample_ids = [int(s) for s in np.unique(store.sample)]
     anchors = [f for f in features if f["size"] / max(n_samples, 1) >= min_frac_anchor]
     if len(anchors) < 3:
-        return {s: (lambda rt: rt) for s in range(n_samples)}
+        return {s: (lambda rt: rt) for s in sample_ids}
 
     corrections = {}
-    for s in range(n_samples):
+    for s in sample_ids:
         xs, ys = [], []
         for feat in anchors:
             # first member peak of this feature belonging to sample s (in feat
@@ -1551,6 +1569,11 @@ def run_alignment(
                 _cleared.append(_name)
             except OSError as exc:
                 flog(f"Could not remove stale {_name} from a previous run: {exc}", "WARN")
+                if _name == "aligned_features.xlsx":
+                    # The final write would fail the same way, after the whole run.
+                    raise RuntimeError(
+                        f"Cannot replace {_name} in the output folder. If it is open "
+                        f"in Excel, close it and start again. ({exc})") from exc
     if _cleared:
         flog(f"Cleared stale output from a previous run: {', '.join(_cleared)}")
 
@@ -1609,6 +1632,15 @@ def run_alignment(
             return
         flog(f"Total MS files: {total}")
         sample_names = [os.path.basename(p) for p in files]
+        # RAW files here are converted by separate detection processes, which
+        # share no lock, so make sure the parser is in place before they start.
+        if any(p.lower().endswith(".raw")
+               and not os.path.exists(os.path.join(cache_dir, Path(p).stem + ".mzML"))
+               for p in files):
+            try:
+                ensure_trfp(cb)
+            except Exception as exc:
+                flog(f"Could not prepare ThermoRawFileParser: {exc}", "WARN")
 
     # ── Peak detection: PROCESS POOL across files, with a serial fallback ─────
     # Each file is independent. Detection is dominated by mzML PARSING, which is
@@ -1647,6 +1679,9 @@ def run_alignment(
                 chrom_by_sample[idx] = d                  # d=chrom (None for MGF samples)
             n_ok += 1
             flog(f"[{idx + 1}/{total}] {name}: {c}; {len(a)} peaks.", "OK")
+            if c == "0 MS1 / 0 MS2 scans" or c == "0 MGF spectra":
+                flog(f"[{idx + 1}/{total}] {name}: no scans could be read from this "
+                     f"file; it will be an empty sample.", "WARN")
         log_q.put(("STAT", (n_done, n_ok, n_peaks_total,
                             _calc_eta(start_time, n_done, total - n_done))))
 
@@ -1717,7 +1752,7 @@ def run_alignment(
     # much correction was applied across the RTs that sample really has
     # peaks at, downsampled the same way _summarize_chromatogram is.
     rtcorr_by_sample = {}
-    for s in range(n_samples):
+    for s in corrections:
         sample_mask = store.sample == s
         if not np.any(sample_mask):
             continue
@@ -1781,6 +1816,7 @@ def scan_input_files(folder, recurse):
     result = []
     if recurse:
         for root, _dirs, fs in os.walk(folder):
+            _dirs[:] = [d for d in _dirs if d != MGF_SUBDIR]
             for f in fs:
                 if f.lower().endswith(SUPPORTED_EXTS):
                     result.append(os.path.join(root, f))
@@ -1788,6 +1824,10 @@ def scan_input_files(folder, recurse):
         for f in sorted(os.listdir(folder)):
             if f.lower().endswith(SUPPORTED_EXTS):
                 result.append(os.path.join(folder, f))
+    # An MGF-only conversion has nothing else to offer, so use the MGF files.
+    mgf_dir = os.path.join(folder, MGF_SUBDIR)
+    if not result and os.path.isdir(mgf_dir):
+        return scan_input_files(mgf_dir, False)
     return sorted(result)
 
 
@@ -1962,6 +2002,8 @@ def run_conversion(
         fmt_label = out_format if out_format.lower() != "both" else "mzML and MGF"
         flog(f"Converting {len(raw_files)} RAW file(s) to {fmt_label}, {n_conv} at a time…")
 
+        mgf_dir = os.path.join(out_dir, MGF_SUBDIR)
+
         def _convert_one(path):
             nonlocal n_done, n_ok
             if stop_event.is_set():
@@ -1971,7 +2013,9 @@ def run_conversion(
                 if out_format.lower() == "both":
                     # Produce both formats: mzML for alignment, MGF for libraries
                     convert_raw(path, out_dir, cb, out_format="mzML")
-                    convert_raw(path, out_dir, cb, out_format="MGF")
+                    convert_raw(path, mgf_dir, cb, out_format="MGF")
+                elif out_format.lower() == "mgf":
+                    convert_raw(path, mgf_dir, cb, out_format="MGF")
                 else:
                     convert_raw(path, out_dir, cb, out_format=out_format)
                 n_ok += 1
@@ -2388,8 +2432,8 @@ class ConvertFrame(JobFrame):
         self._log("INFO", f"Queued {self._total} file(s).  Output -> {out_dir}")
 
         self._thread = threading.Thread(
-            target=run_conversion,
-            args=(files, out_dir, self._stop_ev, self._log_q),
+            target=_run_job,
+            args=(run_conversion, self._log_q, files, out_dir, self._stop_ev, self._log_q),
             kwargs={"out_format": out_format},
             daemon=True,
         )
@@ -2427,6 +2471,16 @@ class ConvertFrame(JobFrame):
                         default_align_out = os.path.join(align_in, OUTPUT_SUBDIR)
                         self._align_frame._outfolder_var.set(default_align_out)
                     self._log("OK", f"Aligned-input auto-set to: {align_in}")
+
+
+def _run_job(worker, log_q, *args, **kwargs):
+    """Thread target for both tabs: an unexpected error is shown in the log and
+    still ends the job, instead of leaving the window waiting forever."""
+    try:
+        worker(*args, **kwargs)
+    except Exception as exc:
+        log_q.put(("LOG", ("ERROR", f"Run failed: {exc}")))
+        log_q.put(("DONE", None))
 
 
 # ── Align tab ───────────────────────────────────────────────────────────────
@@ -2614,8 +2668,8 @@ class AlignFrame(JobFrame):
         self._log("INFO", f"Queued {self._total} file(s).  Output -> {out_dir}")
 
         self._thread = threading.Thread(
-            target=run_alignment,
-            args=(files, out_dir, peak_params, grp_params,
+            target=_run_job,
+            args=(run_alignment, self._log_q, files, out_dir, peak_params, grp_params,
                   self._stop_ev, self._pause_ev, self._log_q),
             kwargs={"skip_conversion": True},
             daemon=True,
@@ -2919,6 +2973,11 @@ def run_headless(argv):
         run_alignment(files, out_dir, peak_params, grp_params,
                       stop_ev, pause_ev, _StdoutSink(), skip_conversion=True)
         xlsx_path = os.path.join(out_dir, "aligned_features.xlsx")
+        # A previous run's file was removed at the start, so this one is ours.
+        if not os.path.exists(xlsx_path):
+            emit({"type": "error",
+                  "message": "No feature table was produced; see the log lines above."})
+            return 1
         emit({"type": "result", "xlsx_path": xlsx_path})
         return 0
     except Exception as e:

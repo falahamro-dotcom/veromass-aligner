@@ -35,6 +35,8 @@ each with its own thread, queue, and log. See `[[two-tab-architecture-verified]]
 ### Convert tab (Tab 0)
 - **Pipeline**: `scan_input_files` → `expand_inputs` (zip extraction) → `convert_raw` (RAW→mzML, concurrent threads) + copy passthrough MS files into output folder
 - **Output**: self-contained folder of mzML-ready files
+- **MGF output** goes to `VeroMass_MGF/` inside that folder; `scan_input_files` skips it unless
+  it is the only input, so a run is never aligned twice (mzML and MGF)
 - **Controls**: Start / Stop / Open Output Folder (no Pause/Reset)
 - **Auto-link**: on completion, sets the Align tab's input folder to the conversion output
 
