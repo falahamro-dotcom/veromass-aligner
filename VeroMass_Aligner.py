@@ -1558,6 +1558,11 @@ def run_alignment(
                 _cleared.append(_name)
             except OSError as exc:
                 flog(f"Could not remove stale {_name} from a previous run: {exc}", "WARN")
+                if _name == "aligned_features.xlsx":
+                    # The final write would fail the same way, after the whole run.
+                    raise RuntimeError(
+                        f"Cannot replace {_name} in the output folder. If it is open "
+                        f"in Excel, close it and start again. ({exc})") from exc
     if _cleared:
         flog(f"Cleared stale output from a previous run: {', '.join(_cleared)}")
 
@@ -2398,8 +2403,8 @@ class ConvertFrame(JobFrame):
         self._log("INFO", f"Queued {self._total} file(s).  Output -> {out_dir}")
 
         self._thread = threading.Thread(
-            target=run_conversion,
-            args=(files, out_dir, self._stop_ev, self._log_q),
+            target=_run_job,
+            args=(run_conversion, self._log_q, files, out_dir, self._stop_ev, self._log_q),
             kwargs={"out_format": out_format},
             daemon=True,
         )
@@ -2437,6 +2442,16 @@ class ConvertFrame(JobFrame):
                         default_align_out = os.path.join(align_in, OUTPUT_SUBDIR)
                         self._align_frame._outfolder_var.set(default_align_out)
                     self._log("OK", f"Aligned-input auto-set to: {align_in}")
+
+
+def _run_job(worker, log_q, *args, **kwargs):
+    """Thread target for both tabs: an unexpected error is shown in the log and
+    still ends the job, instead of leaving the window waiting forever."""
+    try:
+        worker(*args, **kwargs)
+    except Exception as exc:
+        log_q.put(("LOG", ("ERROR", f"Run failed: {exc}")))
+        log_q.put(("DONE", None))
 
 
 # ── Align tab ───────────────────────────────────────────────────────────────
@@ -2624,8 +2639,8 @@ class AlignFrame(JobFrame):
         self._log("INFO", f"Queued {self._total} file(s).  Output -> {out_dir}")
 
         self._thread = threading.Thread(
-            target=run_alignment,
-            args=(files, out_dir, peak_params, grp_params,
+            target=_run_job,
+            args=(run_alignment, self._log_q, files, out_dir, peak_params, grp_params,
                   self._stop_ev, self._pause_ev, self._log_q),
             kwargs={"skip_conversion": True},
             daemon=True,
@@ -2929,6 +2944,11 @@ def run_headless(argv):
         run_alignment(files, out_dir, peak_params, grp_params,
                       stop_ev, pause_ev, _StdoutSink(), skip_conversion=True)
         xlsx_path = os.path.join(out_dir, "aligned_features.xlsx")
+        # A previous run's file was removed at the start, so this one is ours.
+        if not os.path.exists(xlsx_path):
+            emit({"type": "error",
+                  "message": "No feature table was produced; see the log lines above."})
+            return 1
         emit({"type": "result", "xlsx_path": xlsx_path})
         return 0
     except Exception as e:
