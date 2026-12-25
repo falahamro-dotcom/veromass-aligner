@@ -1351,12 +1351,14 @@ def compute_rt_correction(store, features, n_samples, min_frac_anchor=0.8, span=
     `_loess_curve`, with linear extrapolation (continuing the boundary
     segment's slope) instead of clamping beyond the anchor range.
     """
+    # The ids actually present: not 0..n_samples-1 when an input file failed.
+    sample_ids = [int(s) for s in np.unique(store.sample)]
     anchors = [f for f in features if f["size"] / max(n_samples, 1) >= min_frac_anchor]
     if len(anchors) < 3:
-        return {s: (lambda rt: rt) for s in range(n_samples)}
+        return {s: (lambda rt: rt) for s in sample_ids}
 
     corrections = {}
-    for s in range(n_samples):
+    for s in sample_ids:
         xs, ys = [], []
         for feat in anchors:
             # first member peak of this feature belonging to sample s (in feat
@@ -1725,7 +1727,7 @@ def run_alignment(
     # much correction was applied across the RTs that sample really has
     # peaks at, downsampled the same way _summarize_chromatogram is.
     rtcorr_by_sample = {}
-    for s in range(n_samples):
+    for s in corrections:
         sample_mask = store.sample == s
         if not np.any(sample_mask):
             continue
